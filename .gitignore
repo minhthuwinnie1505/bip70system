@@ -4,11 +4,15 @@ node_modules/
 # Private keys
 certs/*_key.pem
 certs/*.key
+certs/merchant_bitcoin_key.hex
 
 # Runtime database
 db/*.sqlite
 db/*.sqlite-shm
 db/*.sqlite-wal
+
+# Runtime/test artifacts
+invoice-test.json
 
 # Logs
 *.log

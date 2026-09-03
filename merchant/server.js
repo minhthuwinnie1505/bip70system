@@ -1,21 +1,21 @@
 /**
  * merchant/server.js
  * ------------------
- * Merchant backend HOÀN CHỈNH cho đồ án:
+ * Merchant backend cho đồ án BIP70:
  *
- * 1. HTTPS thật với TLS certificate.
- * 2. PaymentRequest được ký bằng X.509 (pki_type=x509+sha256).
+ * 1. HTTPS với TLS certificate.
+ * 2. PaymentRequest được ký bằng X.509.
  * 3. Invoice lưu trong SQLite với state machine:
  *      PENDING -> PAID -> CONFIRMED
  * 4. Khi nhận Payment:
  *      - kiểm tra expiry
  *      - kiểm tra merchant_data
  *      - kiểm tra nonce / replay
- *      - kiểm tra transaction tồn tại
+ *      - kiểm tra transaction
  *      - verify ECDSA secp256k1
  *      - verify amount + merchant address
  *      - tự tính txid
- *      - chỉ sau đó mới markPaid()
+ *      - sau đó mới markPaid()
  * 5. Có endpoint mô phỏng confirmation.
  * 6. Có webhook khi trạng thái invoice thay đổi.
  */
@@ -36,49 +36,162 @@ const txb = require('../crypto/tx-builder');
 const validators = require('../security/validators');
 const { InvoiceStore } = require('../db/database');
 
-
-// ============================================================
-// CONFIG
-// ============================================================
-
 const PORT = process.env.PORT || 4743;
-const HOST_URL = process.env.HOST_URL || `https://localhost:${PORT}`;
-const CERT_DIR = path.join(__dirname, '..', 'certs');
 
+const HOST_URL =
+  process.env.HOST_URL ||
+  `https://localhost:${PORT}`;
 
-// ============================================================
-// DATABASE
-// ============================================================
+const CERT_DIR =
+  path.join(__dirname, '..', 'certs');
 
-const store = new InvoiceStore();
+const store =
+  new InvoiceStore();
 
-
-// ============================================================
-// MERCHANT X.509 IDENTITY
-// ============================================================
-
-const identity = x509signer.loadMerchantIdentity();
-
-const pkiData = x509signer.encodePkiData([
-  identity.merchantCertDer,
-  identity.caCertDer,
-]);
-
-
-// ============================================================
-// MERCHANT BITCOIN KEY
-// ============================================================
-
-/*
- * Demo:
- * - tạo một key mới mỗi lần server khởi động
- * - dùng Bitcoin testnet
- *
- * Thực tế có thể dùng HD wallet / BIP32 để
- * tạo address riêng cho từng invoice.
+/**
+ * ============================================================
+ * X.509 MERCHANT IDENTITY
+ * ============================================================
  */
 
-const merchantPrivateKey = secp.generatePrivateKey();
+const identity =
+  x509signer.loadMerchantIdentity();
+
+const pkiData =
+  x509signer.encodePkiData([
+    identity.merchantCertDer,
+    identity.caCertDer,
+  ]);
+
+/**
+ * ============================================================
+ * MERCHANT BITCOIN PRIVATE KEY
+ * ============================================================
+ *
+ * Private key này dùng để tạo merchant Bitcoin address.
+ *
+ * Không generate key mới mỗi lần restart server.
+ *
+ * Nếu file key đã tồn tại:
+ *   -> load key cũ
+ *
+ * Nếu chưa tồn tại:
+ *   -> generate key mới
+ *   -> lưu vào certs/merchant_bitcoin_key.hex
+ *
+ * File này phải được .gitignore.
+ * Không commit private key lên GitHub.
+ */
+
+const MERCHANT_KEY_FILE =
+  path.join(
+    CERT_DIR,
+    'merchant_bitcoin_key.hex'
+  );
+
+function loadOrCreateMerchantPrivateKey() {
+  /**
+   * Trường hợp 1:
+   * Merchant Bitcoin private key đã tồn tại.
+   */
+  if (
+    fs.existsSync(
+      MERCHANT_KEY_FILE
+    )
+  ) {
+    const keyHex =
+      fs.readFileSync(
+        MERCHANT_KEY_FILE,
+        'utf8'
+      ).trim();
+
+    /**
+     * Private key secp256k1 phải có
+     * đúng 32 bytes = 64 hex characters.
+     */
+    if (
+      !/^[0-9a-fA-F]{64}$/.test(
+        keyHex
+      )
+    ) {
+      throw new Error(
+        'Merchant Bitcoin private key không hợp lệ: ' +
+        'phải là 64 ký tự hexadecimal'
+      );
+    }
+
+    const privateKey =
+      BigInt(
+        '0x' + keyHex
+      );
+
+    /**
+     * Kiểm tra private key nằm trong
+     * khoảng hợp lệ của secp256k1:
+     *
+     * 1 <= privateKey < N
+     */
+    if (
+      privateKey <= 0n ||
+      privateKey >= secp.N
+    ) {
+      throw new Error(
+        'Merchant Bitcoin private key nằm ngoài phạm vi secp256k1'
+      );
+    }
+
+    console.log(
+      '[merchant] Đã nạp merchant Bitcoin private key hiện có.'
+    );
+
+    return privateKey;
+  }
+
+  /**
+   * Trường hợp 2:
+   * Chưa có key -> generate một lần.
+   */
+  const privateKey =
+    secp.generatePrivateKey();
+
+  /**
+   * generatePrivateKey() trả về BigInt.
+   * Chuyển thành 64-character hexadecimal.
+   */
+  const keyHex =
+    privateKey
+      .toString(16)
+      .padStart(64, '0');
+
+  /**
+   * Lưu key local.
+   *
+   * mode 0o600:
+   * chỉ owner có quyền đọc/ghi
+   * trên các hệ thống hỗ trợ POSIX permissions.
+   */
+  fs.writeFileSync(
+    MERCHANT_KEY_FILE,
+    keyHex,
+    {
+      encoding: 'utf8',
+      mode: 0o600,
+    }
+  );
+
+  console.log(
+    '[merchant] Đã tạo merchant Bitcoin private key mới.'
+  );
+
+  console.log(
+    `[merchant] Key được lưu tại: ${MERCHANT_KEY_FILE}`
+  );
+
+  return privateKey;
+}
+
+const merchantPrivateKey =
+  loadOrCreateMerchantPrivateKey();
 
 const merchantPubkey =
   secp.getPublicKey(
@@ -92,37 +205,37 @@ const merchantAddress =
     0x6f
   );
 
-
-// ============================================================
-// BUILD + SIGN PAYMENT REQUEST
-// ============================================================
+/**
+ * ============================================================
+ * PAYMENT REQUEST
+ * ============================================================
+ */
 
 function buildAndSignPaymentRequest(invoice) {
-
-  /*
-   * PaymentDetails
-   */
-
   const paymentDetails =
     bip70.encodePaymentDetails({
-
       network: 'test',
 
       outputs: [
         {
-          amount: invoice.satoshis,
+          amount:
+            invoice.satoshis,
 
-          script: txb.p2pkhScriptPubKey(
-            merchantAddress.hash160
-          ),
+          script:
+            txb.p2pkhScriptPubKey(
+              merchantAddress.hash160
+            ),
         },
       ],
 
-      time: invoice.created_at,
+      time:
+        invoice.created_at,
 
-      expires: invoice.expires_at,
+      expires:
+        invoice.expires_at,
 
-      memo: invoice.memo,
+      memo:
+        invoice.memo,
 
       paymentUrl:
         `${HOST_URL}/api/payment/${invoice.id}`,
@@ -130,27 +243,27 @@ function buildAndSignPaymentRequest(invoice) {
       merchantData:
         Buffer.from(
           JSON.stringify({
-            orderId: invoice.id,
-            nonce: invoice.nonce,
+            orderId:
+              invoice.id,
+
+            nonce:
+              invoice.nonce,
           })
         ),
     });
 
-
-  /*
-   * Build PaymentRequest chưa có signature.
-   *
-   * Theo BIP70:
-   * signature được tính trên toàn bộ PaymentRequest
-   * với field signature là empty.
+  /**
+   * Tạo PaymentRequest unsigned.
+   * signature để Buffer.alloc(0)
+   * trước khi ký.
    */
-
   const unsignedPR =
     bip70.encodePaymentRequest({
+      paymentDetailsVersion:
+        1,
 
-      paymentDetailsVersion: 1,
-
-      pkiType: 'x509+sha256',
+      pkiType:
+        'x509+sha256',
 
       pkiData,
 
@@ -161,29 +274,23 @@ function buildAndSignPaymentRequest(invoice) {
         Buffer.alloc(0),
     });
 
-
-  /*
-   * Ký PaymentRequest bằng private key
-   * tương ứng với merchant X.509 certificate.
-   */
-
   const signature =
     x509signer.signPaymentRequestBytes(
       unsignedPR,
       identity.privateKeyPem
     );
 
-
-  /*
-   * Build PaymentRequest hoàn chỉnh.
+  /**
+   * Tạo PaymentRequest hoàn chỉnh
+   * với X.509 signature.
    */
-
   const signedPR =
     bip70.encodePaymentRequest({
+      paymentDetailsVersion:
+        1,
 
-      paymentDetailsVersion: 1,
-
-      pkiType: 'x509+sha256',
+      pkiType:
+        'x509+sha256',
 
       pkiData,
 
@@ -193,29 +300,30 @@ function buildAndSignPaymentRequest(invoice) {
       signature,
     });
 
-
   return signedPR;
 }
 
-
-// ============================================================
-// WEBHOOK
-// ============================================================
+/**
+ * ============================================================
+ * WEBHOOK
+ * ============================================================
+ */
 
 function callWebhook(invoice, event) {
-
-  if (!invoice.webhook_url) {
+  if (
+    !invoice.webhook_url
+  ) {
     return;
   }
 
   try {
-
     const url =
-      new URL(invoice.webhook_url);
+      new URL(
+        invoice.webhook_url
+      );
 
     const payload =
       JSON.stringify({
-
         event,
 
         invoiceId:
@@ -228,15 +336,15 @@ function callWebhook(invoice, event) {
           invoice.txid,
 
         at:
-          Math.floor(Date.now() / 1000),
+          Math.floor(
+            Date.now() / 1000
+          ),
       });
-
 
     const mod =
       url.protocol === 'https:'
         ? https
         : http;
-
 
     const req =
       mod.request(
@@ -249,12 +357,12 @@ function callWebhook(invoice, event) {
               'application/json',
 
             'Content-Length':
-              Buffer.byteLength(payload),
+              Buffer.byteLength(
+                payload
+              ),
           },
         },
-
         (res) => {
-
           res.on(
             'data',
             () => {}
@@ -263,23 +371,17 @@ function callWebhook(invoice, event) {
           res.on(
             'end',
             () => {
-
               if (
                 res.statusCode < 300
               ) {
-
                 store.markWebhookDelivered(
                   invoice.id
                 );
-
               }
-
             }
           );
-
         }
       );
-
 
     req.on(
       'error',
@@ -290,32 +392,26 @@ function callWebhook(invoice, event) {
         )
     );
 
-
-    req.write(payload);
+    req.write(
+      payload
+    );
 
     req.end();
-
   } catch (e) {
-
     console.error(
       '[webhook] URL không hợp lệ:',
       e.message
     );
-
   }
 }
 
+/**
+ * ============================================================
+ * HTTP HELPERS
+ * ============================================================
+ */
 
-// ============================================================
-// HTTP HELPERS
-// ============================================================
-
-function sendJSON(
-  res,
-  status,
-  obj
-) {
-
+function sendJSON(res, status, obj) {
   const body =
     JSON.stringify(
       obj,
@@ -331,15 +427,14 @@ function sendJSON(
     }
   );
 
-  res.end(body);
+  res.end(
+    body
+  );
 }
 
-
 function readBody(req) {
-
   return new Promise(
     (resolve, reject) => {
-
       const chunks = [];
 
       req.on(
@@ -352,7 +447,9 @@ function readBody(req) {
         'end',
         () =>
           resolve(
-            Buffer.concat(chunks)
+            Buffer.concat(
+              chunks
+            )
           )
       );
 
@@ -360,27 +457,21 @@ function readBody(req) {
         'error',
         reject
       );
-
     }
   );
 }
 
+/**
+ * ============================================================
+ * STATIC FILE SERVER
+ * ============================================================
+ */
 
-// ============================================================
-// STATIC FILE SERVER
-// ============================================================
-
-function serveStatic(
-  req,
-  res,
-  pathname
-) {
-
+function serveStatic(req, res, pathname) {
   const filePath =
     pathname === '/'
       ? '/index.html'
       : pathname;
-
 
   const publicDir =
     path.join(
@@ -389,52 +480,45 @@ function serveStatic(
       'public'
     );
 
-
   const fullPath =
     path.join(
       publicDir,
       filePath
     );
 
-
   if (
     !fullPath.startsWith(
       publicDir
     )
   ) {
-
-    res.writeHead(403);
+    res.writeHead(
+      403
+    );
 
     return res.end(
       'Forbidden'
     );
-
   }
-
 
   fs.readFile(
     fullPath,
     (err, data) => {
-
       if (err) {
-
-        res.writeHead(404);
+        res.writeHead(
+          404
+        );
 
         return res.end(
           'Not found'
         );
-
       }
-
 
       const ext =
         path.extname(
           fullPath
         );
 
-
       const type = {
-
         '.html':
           'text/html',
 
@@ -443,68 +527,67 @@ function serveStatic(
 
         '.css':
           'text/css',
-
       }[ext] ||
         'application/octet-stream';
-
 
       res.writeHead(
         200,
         {
           'Content-Type':
-            type + '; charset=utf-8',
+            type +
+            '; charset=utf-8',
         }
       );
 
-      res.end(data);
-
+      res.end(
+        data
+      );
     }
   );
 }
 
-
-// ============================================================
-// REQUEST HANDLER
-// ============================================================
+/**
+ * ============================================================
+ * REQUEST HANDLER
+ * ============================================================
+ */
 
 const requestHandler =
   async (req, res) => {
-
     try {
-
       const url =
         new URL(
           req.url,
           HOST_URL
         );
 
-
-      // ========================================================
-      // POST /api/create-invoice
-      // ========================================================
+      /**
+       * ======================================================
+       * POST /api/create-invoice
+       * ======================================================
+       */
 
       if (
         req.method === 'POST' &&
         url.pathname ===
           '/api/create-invoice'
       ) {
-
         const body =
-          await readBody(req);
-
+          await readBody(
+            req
+          );
 
         let parsedBody;
 
         try {
-
           parsedBody =
             JSON.parse(
-              body.toString('utf8') ||
+              body.toString(
+                'utf8'
+              ) ||
               '{}'
             );
-
         } catch (e) {
-
           return sendJSON(
             res,
             400,
@@ -516,9 +599,7 @@ const requestHandler =
                 e.message,
             }
           );
-
         }
-
 
         const {
           amountBTC,
@@ -526,12 +607,10 @@ const requestHandler =
           webhookUrl,
         } = parsedBody;
 
-
         if (
           !amountBTC ||
           Number(amountBTC) <= 0
         ) {
-
           return sendJSON(
             res,
             400,
@@ -540,21 +619,18 @@ const requestHandler =
                 'amountBTC không hợp lệ',
             }
           );
-
         }
-
 
         const id =
           crypto
             .randomBytes(8)
             .toString('hex');
 
-
         const satoshis =
           Math.round(
-            Number(amountBTC) * 1e8
+            Number(amountBTC) *
+            1e8
           );
-
 
         if (
           !Number.isSafeInteger(
@@ -562,7 +638,6 @@ const requestHandler =
           ) ||
           satoshis <= 0
         ) {
-
           return sendJSON(
             res,
             400,
@@ -571,13 +646,10 @@ const requestHandler =
                 'amountBTC tạo ra số satoshi không hợp lệ',
             }
           );
-
         }
-
 
         const invoice =
           store.createInvoice({
-
             id,
 
             memo:
@@ -596,16 +668,14 @@ const requestHandler =
               900,
 
             webhookUrl:
-              webhookUrl || null,
-
+              webhookUrl ||
+              null,
           });
-
 
         return sendJSON(
           res,
           200,
           {
-
             invoiceId:
               invoice.id,
 
@@ -627,64 +697,57 @@ const requestHandler =
 
             expiresAt:
               invoice.expires_at,
-
           }
         );
-
       }
 
-
-      // ========================================================
-      // GET /api/payment-request/:id
-      // ========================================================
+      /**
+       * ======================================================
+       * GET /api/payment-request/:id
+       * ======================================================
+       */
 
       let m =
         url.pathname.match(
           /^\/api\/payment-request\/([a-f0-9]+)$/
         );
 
-
       if (
         req.method === 'GET' &&
         m
       ) {
-
         const invoice =
           store.getById(
             m[1]
           );
 
-
         if (!invoice) {
-
-          res.writeHead(404);
+          res.writeHead(
+            404
+          );
 
           return res.end(
             'Invoice not found'
           );
-
         }
-
 
         if (
           invoice.status !==
           'PENDING'
         ) {
-
-          res.writeHead(410);
+          res.writeHead(
+            410
+          );
 
           return res.end(
             `Invoice ở trạng thái ${invoice.status}, không thể lấy PaymentRequest nữa`
           );
-
         }
-
 
         const buf =
           buildAndSignPaymentRequest(
             invoice
           );
-
 
         res.writeHead(
           200,
@@ -697,67 +760,69 @@ const requestHandler =
           }
         );
 
-
-        return res.end(buf);
+        return res.end(
+          buf
+        );
       }
 
-
-      // ========================================================
-      // POST /api/payment/:id
-      //
-      // SECURITY PIPELINE
-      //
-      // 1. Invoice tồn tại
-      // 2. Invoice chưa hết hạn
-      // 3. Decode Payment
-      // 4. merchant_data hợp lệ
-      // 5. orderId đúng
-      // 6. nonce đúng
-      // 7. Invoice PENDING
-      // 8. Transaction tồn tại
-      // 9. ECDSA signature hợp lệ
-      // 10. Amount + merchant address đúng
-      // 11. Tự tính txid
-      // 12. PENDING -> PAID
-      // 13. Webhook
-      // 14. PaymentACK
-      // ========================================================
+      /**
+       * ======================================================
+       * POST /api/payment/:id
+       *
+       * SECURITY PIPELINE
+       *
+       * 1. Invoice tồn tại
+       * 2. Invoice chưa hết hạn
+       * 3. Decode Payment
+       * 4. merchant_data hợp lệ
+       * 5. orderId đúng
+       * 6. nonce đúng
+       * 7. Invoice PENDING
+       * 8. Transaction tồn tại
+       * 9. ECDSA signature hợp lệ
+       * 10. Amount + merchant address đúng
+       * 11. Tự tính txid
+       * 12. PENDING -> PAID
+       * 13. Webhook
+       * 14. PaymentACK
+       * ======================================================
+       */
 
       m =
         url.pathname.match(
           /^\/api\/payment\/([a-f0-9]+)$/
         );
 
-
       if (
         req.method === 'POST' &&
         m
       ) {
-
-        // ------------------------------------------------------
-        // 1. Load invoice
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 1. Load invoice
+         * ----------------------------------------------------
+         */
 
         const invoice =
           store.getById(
             m[1]
           );
 
-
         if (!invoice) {
-
-          res.writeHead(404);
+          res.writeHead(
+            404
+          );
 
           return res.end(
             'Invoice not found'
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 2. Check expiry
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 2. Check expiry
+         * ----------------------------------------------------
+         */
 
         const expiryCheck =
           validators.checkNotExpired({
@@ -765,9 +830,9 @@ const requestHandler =
               invoice.expires_at,
           });
 
-
-        if (!expiryCheck.ok) {
-
+        if (
+          !expiryCheck.ok
+        ) {
           store.expireOldPending();
 
           return sendJSON(
@@ -778,29 +843,27 @@ const requestHandler =
                 expiryCheck.reason,
             }
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 3. Decode BIP70 Payment
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 3. Decode BIP70 Payment
+         * ----------------------------------------------------
+         */
 
         const body =
-          await readBody(req);
-
+          await readBody(
+            req
+          );
 
         let payment;
 
         try {
-
           payment =
             bip70.decodePayment(
               body
             );
-
         } catch (e) {
-
           return sendJSON(
             res,
             400,
@@ -812,13 +875,13 @@ const requestHandler =
                 e.message,
             }
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 4. Verify merchant_data
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 4. Verify merchant_data
+         * ----------------------------------------------------
+         */
 
         const nonceCheck =
           validators.checkNonceFormat(
@@ -826,13 +889,11 @@ const requestHandler =
               Buffer.alloc(0)
           );
 
-
         if (
           !nonceCheck.ok ||
           nonceCheck.orderId !==
             invoice.id
         ) {
-
           return sendJSON(
             res,
             400,
@@ -842,19 +903,18 @@ const requestHandler =
                 nonceCheck.reason,
             }
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 5. Verify nonce chính xác
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 5. Verify nonce
+         * ----------------------------------------------------
+         */
 
         if (
           nonceCheck.nonce !==
           invoice.nonce
         ) {
-
           return sendJSON(
             res,
             400,
@@ -863,19 +923,18 @@ const requestHandler =
                 'Nonce không khớp invoice — payment có thể bị giả mạo hoặc replay',
             }
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 6. Invoice phải vẫn PENDING
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 6. Invoice phải vẫn PENDING
+         * ----------------------------------------------------
+         */
 
         if (
           invoice.status !==
           'PENDING'
         ) {
-
           return sendJSON(
             res,
             409,
@@ -884,22 +943,22 @@ const requestHandler =
                 `Invoice không còn ở trạng thái PENDING: ${invoice.status}`,
             }
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 7. Transaction phải tồn tại
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 7. Transaction phải tồn tại
+         * ----------------------------------------------------
+         */
 
         if (
           !payment.transactions ||
           !Array.isArray(
             payment.transactions
           ) ||
-          payment.transactions.length !== 1
+          payment.transactions.length !==
+            1
         ) {
-
           return sendJSON(
             res,
             400,
@@ -908,19 +967,17 @@ const requestHandler =
                 'Payment phải chứa đúng 1 Bitcoin transaction',
             }
           );
-
         }
-
 
         const rawTx =
           payment.transactions[0];
 
-
         if (
-          !Buffer.isBuffer(rawTx) ||
+          !Buffer.isBuffer(
+            rawTx
+          ) ||
           rawTx.length === 0
         ) {
-
           return sendJSON(
             res,
             400,
@@ -929,30 +986,26 @@ const requestHandler =
                 'Bitcoin transaction không hợp lệ hoặc rỗng',
             }
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 8. Verify ECDSA secp256k1
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 8. Verify ECDSA secp256k1
+         * ----------------------------------------------------
+         */
 
         let verification;
 
         try {
-
           verification =
             txb.verifyLegacyP2PKHTransaction(
               rawTx
             );
-
         } catch (e) {
-
           console.error(
             '[security] ECDSA verification failed:',
             e.message
           );
-
 
           return sendJSON(
             res,
@@ -965,15 +1018,13 @@ const requestHandler =
                 e.message,
             }
           );
-
         }
-
 
         if (
           !verification ||
-          verification.valid !== true
+          verification.valid !==
+            true
         ) {
-
           return sendJSON(
             res,
             400,
@@ -982,42 +1033,17 @@ const requestHandler =
                 'Transaction bị từ chối: chữ ký ECDSA không hợp lệ',
             }
           );
-
         }
-
 
         console.log(
           '[security] ✓ ECDSA transaction signature hợp lệ'
         );
 
-
-        // ------------------------------------------------------
-        // 9. Verify amount + merchant address
-        // ------------------------------------------------------
-        //
-        // QUAN TRỌNG:
-        //
-        // validators.checkAmountAndAddressMatch()
-        // KHÔNG nhận rawTx.
-        //
-        // Signature:
-        //
-        //   checkAmountAndAddressMatch(
-        //      expectedSatoshis,
-        //      expectedHash160Hex,
-        //      actualOutputs
-        //   )
-        //
-        // Vì vậy phải lấy output đã parse từ
-        // transaction verifier.
-        //
-        // Merchant address trong invoice là Base58,
-        // còn validator cần Hash160.
-        //
-        // Trong demo này merchantAddress.hash160
-        // chính là Hash160 tương ứng với
-        // merchantAddress.address được dùng để tạo invoice.
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 9. Verify amount + merchant address
+         * ----------------------------------------------------
+         */
 
         const actualOutputs =
           verification.tx &&
@@ -1027,12 +1053,11 @@ const requestHandler =
             ? verification.tx.outputs
             : null;
 
-
         if (
           !actualOutputs ||
-          actualOutputs.length === 0
+          actualOutputs.length ===
+            0
         ) {
-
           return sendJSON(
             res,
             400,
@@ -1041,69 +1066,56 @@ const requestHandler =
                 'Không thể đọc transaction outputs để kiểm tra amount/address',
             }
           );
-
         }
 
-
-        /*
-         * Chuẩn hóa output về dạng validator yêu cầu:
+        /**
+         * Chuẩn hóa output về:
          *
          * {
          *   value: Number,
          *   hash160: Buffer
          * }
-         *
-         * Nếu tx-builder đã parse sẵn hash160
-         * thì giữ nguyên.
-         *
-         * Nếu chỉ có scriptPubKey thì parse P2PKH
-         * để lấy hash160.
          */
 
         const normalizedOutputs =
           actualOutputs.map(
             (output) => {
-
               let hash160 =
                 output.hash160;
 
-
-              /*
-               * Trường hợp tx-builder đã cung cấp hash160.
+              /**
+               * Nếu hash160 là string hex
+               * thì convert thành Buffer.
                */
-
               if (
                 hash160 &&
-                !Buffer.isBuffer(hash160)
+                !Buffer.isBuffer(
+                  hash160
+                )
               ) {
-
                 if (
-                  typeof hash160 === 'string' &&
+                  typeof hash160 ===
+                    'string' &&
                   /^[0-9a-fA-F]{40}$/.test(
                     hash160
                   )
                 ) {
-
                   hash160 =
                     Buffer.from(
                       hash160,
                       'hex'
                     );
-
                 } else {
-
-                  hash160 = null;
-
+                  hash160 =
+                    null;
                 }
-
               }
 
-
-              /*
+              /**
                * Nếu chưa có hash160,
-               * thử parse từ script P2PKH.
+               * parse từ P2PKH script.
                *
-               * P2PKH script:
+               * P2PKH:
                *
                * OP_DUP
                * OP_HASH160
@@ -1112,31 +1124,34 @@ const requestHandler =
                * OP_EQUALVERIFY
                * OP_CHECKSIG
                */
-
               const script =
                 output.scriptPubKey ||
                 output.script;
 
-
               if (
                 !hash160 &&
-                Buffer.isBuffer(script) &&
-                script.length === 25 &&
-                script[0] === 0x76 &&
-                script[1] === 0xa9 &&
-                script[2] === 0x14 &&
-                script[23] === 0x88 &&
-                script[24] === 0xac
+                Buffer.isBuffer(
+                  script
+                ) &&
+                script.length ===
+                  25 &&
+                script[0] ===
+                  0x76 &&
+                script[1] ===
+                  0xa9 &&
+                script[2] ===
+                  0x14 &&
+                script[23] ===
+                  0x88 &&
+                script[24] ===
+                  0xac
               ) {
-
                 hash160 =
                   script.subarray(
                     3,
                     23
                   );
-
               }
-
 
               return {
                 value:
@@ -1148,17 +1163,8 @@ const requestHandler =
 
                 hash160,
               };
-
             }
           );
-
-
-        /*
-         * Loại các output không phải P2PKH.
-         *
-         * Validator sẽ chỉ match output
-         * có hash160 hợp lệ.
-         */
 
         const validatorOutputs =
           normalizedOutputs.filter(
@@ -1169,14 +1175,14 @@ const requestHandler =
               Buffer.isBuffer(
                 output.hash160
               ) &&
-              output.hash160.length === 20
+              output.hash160.length ===
+                20
           );
 
-
         if (
-          validatorOutputs.length === 0
+          validatorOutputs.length ===
+          0
         ) {
-
           return sendJSON(
             res,
             400,
@@ -1185,36 +1191,22 @@ const requestHandler =
                 'Transaction không chứa P2PKH output hợp lệ',
             }
           );
-
         }
-
-
-        /*
-         * Dùng Hash160 của merchant thay vì
-         * Base58 address.
-         */
 
         const amountAddressCheck =
           validators.checkAmountAndAddressMatch(
-
             invoice.satoshis,
-
             merchantAddress.hash160,
-
             validatorOutputs
-
           );
-
 
         if (
           !amountAddressCheck.ok
         ) {
-
           console.error(
             '[security] Amount/address validation failed:',
             amountAddressCheck.reason
           );
-
 
           return sendJSON(
             res,
@@ -1227,26 +1219,16 @@ const requestHandler =
                 amountAddressCheck.reason,
             }
           );
-
         }
-
 
         console.log(
           `[security] ✓ Amount/address hợp lệ: ${invoice.satoshis} sat → ${merchantAddress.address}`
         );
 
-
-        // ------------------------------------------------------
-        // 10. Tự tính txid
-        // ------------------------------------------------------
-
-        /*
-         * Không tin txid từ client.
-         *
-         * Bitcoin legacy txid:
-         *
-         * SHA256d(rawTx)
-         * rồi reverse byte order.
+        /**
+         * ----------------------------------------------------
+         * 10. Tự tính txid
+         * ----------------------------------------------------
          */
 
         const realTxid =
@@ -1256,10 +1238,8 @@ const requestHandler =
             .reverse()
             .toString('hex');
 
-
         const txSizeBytes =
           rawTx.length;
-
 
         console.log(
           `[security] ✓ TXID tự tính: ${realTxid}`
@@ -1269,10 +1249,11 @@ const requestHandler =
           `[security] ✓ Transaction size: ${txSizeBytes} bytes`
         );
 
-
-        // ------------------------------------------------------
-        // 11. Chỉ bây giờ mới mark PAID
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 11. Chỉ bây giờ mới mark PAID
+         * ----------------------------------------------------
+         */
 
         const result =
           store.markPaid(
@@ -1286,9 +1267,9 @@ const requestHandler =
             }
           );
 
-
-        if (!result.ok) {
-
+        if (
+          !result.ok
+        ) {
           return sendJSON(
             res,
             409,
@@ -1298,34 +1279,32 @@ const requestHandler =
                 result.reason,
             }
           );
-
         }
 
-
-        // ------------------------------------------------------
-        // 12. Webhook
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 12. Webhook
+         * ----------------------------------------------------
+         */
 
         callWebhook(
           result.invoice,
           'invoice.paid'
         );
 
-
-        // ------------------------------------------------------
-        // 13. PaymentACK
-        // ------------------------------------------------------
+        /**
+         * ----------------------------------------------------
+         * 13. PaymentACK
+         * ----------------------------------------------------
+         */
 
         const ackBuf =
           bip70.encodePaymentACK({
-
             payment,
 
             memo:
               `Đã nhận thanh toán. txid=${realTxid}. Đang chờ xác nhận trên mạng.`,
-
           });
-
 
         res.writeHead(
           200,
@@ -1338,40 +1317,36 @@ const requestHandler =
           }
         );
 
-
         return res.end(
           ackBuf
         );
-
       }
 
-
-      // ========================================================
-      // POST /api/invoice/:id/confirm
-      // ========================================================
-      //
-      // Mô phỏng block watcher.
-      // ========================================================
+      /**
+       * ======================================================
+       * POST /api/invoice/:id/confirm
+       * ======================================================
+       *
+       * Mô phỏng block watcher.
+       */
 
       m =
         url.pathname.match(
           /^\/api\/invoice\/([a-f0-9]+)\/confirm$/
         );
 
-
       if (
         req.method === 'POST' &&
         m
       ) {
-
         const result =
           store.markConfirmed(
             m[1]
           );
 
-
-        if (!result.ok) {
-
+        if (
+          !result.ok
+        ) {
           return sendJSON(
             res,
             409,
@@ -1380,53 +1355,49 @@ const requestHandler =
                 result.reason,
             }
           );
-
         }
-
 
         callWebhook(
           result.invoice,
           'invoice.confirmed'
         );
 
-
         return sendJSON(
           res,
           200,
           {
-            ok: true,
+            ok:
+              true,
 
             invoice:
               result.invoice,
           }
         );
-
       }
 
-
-      // ========================================================
-      // GET /api/invoice/:id
-      // ========================================================
+      /**
+       * ======================================================
+       * GET /api/invoice/:id
+       * ======================================================
+       */
 
       m =
         url.pathname.match(
           /^\/api\/invoice\/([a-f0-9]+)$/
         );
 
-
       if (
         req.method === 'GET' &&
         m
       ) {
-
         const invoice =
           store.getById(
             m[1]
           );
 
-
-        if (!invoice) {
-
+        if (
+          !invoice
+        ) {
           return sendJSON(
             res,
             404,
@@ -1435,9 +1406,7 @@ const requestHandler =
                 'not found',
             }
           );
-
         }
-
 
         return sendJSON(
           res,
@@ -1451,80 +1420,72 @@ const requestHandler =
               ),
           }
         );
-
       }
 
-
-      // ========================================================
-      // GET /api/stats
-      // ========================================================
+      /**
+       * ======================================================
+       * GET /api/stats
+       * ======================================================
+       */
 
       if (
         req.method === 'GET' &&
         url.pathname ===
           '/api/stats'
       ) {
-
         return sendJSON(
           res,
           200,
           store.stats()
         );
-
       }
 
-
-      // ========================================================
-      // STATIC
-      // ========================================================
+      /**
+       * ======================================================
+       * STATIC
+       * ======================================================
+       */
 
       if (
         req.method === 'GET'
       ) {
-
         return serveStatic(
           req,
           res,
           url.pathname
         );
-
       }
 
-
-      res.writeHead(405);
+      res.writeHead(
+        405
+      );
 
       res.end(
         'Method not allowed'
       );
-
-
     } catch (err) {
-
       console.error(
         err
       );
-
 
       res.writeHead(
         500
       );
 
-
       res.end(
         'Internal server error: ' +
         err.message
       );
-
     }
   };
 
-
-// ============================================================
-// HTTPS SERVER
-// ============================================================
+/**
+ * ============================================================
+ * HTTPS SERVER
+ * ============================================================
+ */
 
 const tlsOptions = {
-
   key:
     fs.readFileSync(
       path.join(
@@ -1540,9 +1501,7 @@ const tlsOptions = {
         'tls_cert.pem'
       )
     ),
-
 };
-
 
 const server =
   https.createServer(
@@ -1550,11 +1509,9 @@ const server =
     requestHandler
   );
 
-
 server.listen(
   PORT,
   () => {
-
     console.log(
       `Merchant HTTPS server: ${HOST_URL}`
     );
@@ -1570,38 +1527,36 @@ server.listen(
           : 'LỖI'
       }`
     );
-
   }
 );
 
-
-// ============================================================
-// PERIODIC EXPIRY CLEANUP
-// ============================================================
+/**
+ * ============================================================
+ * PERIODIC EXPIRY CLEANUP
+ * ============================================================
+ */
 
 setInterval(
   () => {
-
     const n =
       store.expireOldPending();
 
-
-    if (n > 0) {
-
+    if (
+      n > 0
+    ) {
       console.log(
         `[cleanup] đã đánh dấu EXPIRED cho ${n} invoice`
       );
-
     }
-
   },
   60000
 );
 
-
-// ============================================================
-// EXPORT
-// ============================================================
+/**
+ * ============================================================
+ * EXPORT
+ * ============================================================
+ */
 
 module.exports = {
   server,

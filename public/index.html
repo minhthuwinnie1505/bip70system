@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BIP70 Payment System — Merchant Dashboard</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e;
+    --amber:#e3a008; --teal:#3fb950; --red:#f85149; --blue:#58a6ff;
+    --mono:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace; --sans:'Inter',system-ui,sans-serif;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);}
+  header{padding:24px 32px;border-bottom:1px solid var(--border);}
+  header .eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--amber);}
+  header h1{margin:6px 0 0;font-size:22px;}
+  header p{margin:6px 0 0;color:var(--muted);font-size:13px;}
+
+  main{padding:24px 32px;display:flex;gap:20px;}
+  main .card:first-child{width:380px;flex-shrink:0;}
+  main .card:last-child{flex:1;min-width:0;}
+  @media (max-width:900px){main{flex-direction:column;}}
+
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:18px 20px;}
+  .card h2{margin:0 0 14px;font-size:14px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;}
+
+  label{display:block;font-size:12px;color:var(--muted);margin:12px 0 5px;}
+  input{width:100%;background:#0d1117;border:1px solid var(--border);color:var(--text);padding:9px 11px;border-radius:6px;font-size:14px;}
+  button{margin-top:16px;width:100%;padding:10px;border-radius:6px;border:none;background:var(--amber);color:#1a1206;font-weight:600;cursor:pointer;}
+  button:hover{opacity:.9;}
+  button.secondary{background:transparent;border:1px solid var(--border);color:var(--text);margin-top:8px;}
+
+  table{width:100%;border-collapse:collapse;font-size:13px;}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);}
+  th{color:var(--muted);font-weight:500;font-size:11px;text-transform:uppercase;}
+  .badge{display:inline-block;padding:2px 9px;border-radius:20px;font-family:var(--mono);font-size:11px;}
+  .badge.PENDING{background:#3a2f10;color:var(--amber);}
+  .badge.PAID{background:#0f3330;color:var(--teal);}
+  .badge.CONFIRMED{background:#0d2a4a;color:var(--blue);}
+  .badge.EXPIRED{background:#3a1414;color:var(--red);}
+
+  .detail{font-family:var(--mono);font-size:12.5px;line-height:1.7;color:var(--muted);}
+  .detail b{color:var(--text);font-weight:500;}
+  .security-row{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:13px;}
+  .dot{width:8px;height:8px;border-radius:50%;flex-shrink:0;}
+  .dot.ok{background:var(--teal);}
+  .dot.warn{background:var(--red);}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="eyebrow">BIP70 Payment System · Merchant Dashboard</div>
+  <h1>Hệ thống thanh toán Bitcoin dựa trên BIP70</h1>
+  <p>HTTPS thật · Chứng chỉ X.509 thật · Database SQLite thật · Chữ ký ECDSA secp256k1 tự cài đặt</p>
+</header>
+
+<main>
+  <section class="card">
+    <h2>Tạo Invoice mới</h2>
+    <label>Số tiền (BTC)</label>
+    <input id="amount" type="number" step="0.00000001" value="0.00042" />
+    <label>Nội dung / memo</label>
+    <input id="memo" type="text" value="Đơn hàng #A102 - Áo thun" />
+    <button id="btnCreate">Tạo Invoice + Ký PaymentRequest (X.509)</button>
+    <button class="secondary" id="btnPay" disabled>Mô phỏng ví thanh toán</button>
+    <button class="secondary" id="btnConfirm" disabled>Xác nhận Confirmation</button>
+
+    <div id="securityPanel" style="margin-top:18px;display:none">
+      <h2 style="margin-top:0">Kiểm tra bảo mật</h2>
+      <div id="securityChecks"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Danh sách Invoice</h2>
+    <table>
+      <thead><tr><th>ID</th><th>Memo</th><th>Số tiền</th><th>Trạng thái</th><th>txid</th></tr></thead>
+      <tbody id="invoiceTable"></tbody>
+    </table>
+  </section>
+</main>
+
+<script src="/dashboard.js"></script>
+</body>
+</html>

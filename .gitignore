@@ -1,0 +1,19 @@
+node_modules/
+.env
+
+# Private keys
+certs/*_key.pem
+certs/*.key
+
+# Runtime database
+db/*.sqlite
+db/*.sqlite-shm
+db/*.sqlite-wal
+
+# Logs
+*.log
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

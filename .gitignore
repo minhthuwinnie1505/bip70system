@@ -5,6 +5,9 @@ node_modules/
 certs/*_key.pem
 certs/*.key
 certs/merchant_bitcoin_key.hex
+certs/ca_key.pem
+certs/merchant_key.pem
+certs/tls_key.pem
 
 # Runtime database
 db/*.sqlite
